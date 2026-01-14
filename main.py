@@ -17,19 +17,21 @@ from src.util.logging import init_logger
 import torch.nn.functional as F
 
 
-def seg_loss(logits, seg_label_tensors, seg_key, fallback_label, criterion, device):
+def seg_loss(logits, seg_label_tensors, seg_key, fallback_label, class_weights, device):
     seg_label_tensor = seg_label_tensors.get(seg_key)
     if seg_label_tensor is None:
-        return criterion(
+        return F.cross_entropy(
             logits.view(-1, logits.shape[-1]),
-            fallback_label.unsqueeze(1).expand_as(logits[:, :, 0]).reshape(-1)
+            fallback_label.unsqueeze(1).expand_as(logits[:, :, 0]).reshape(-1),
+            weight=class_weights
         )
     seg_label_tensor = seg_label_tensor.to(device)
     t = min(logits.shape[1], seg_label_tensor.shape[1])
     return F.cross_entropy(
         logits[:, :t, :].reshape(-1, logits.shape[-1]),
         seg_label_tensor[:, :t].reshape(-1),
-        ignore_index=-100
+        ignore_index=-100,
+        weight=class_weights
     )
 
 def compute_eer(labels, scores):
@@ -49,7 +51,7 @@ def compute_eer(labels, scores):
     idx = np.nanargmin(np.absolute(fnr - fpr))
     return float((fnr[idx] + fpr[idx]) / 2.0)
 
-def train_one_epoch(model, train_loader, optimizer, criterion, device, logger):
+def train_one_epoch(model, train_loader, optimizer, criterion, class_weights, device, logger):
     """
     Train for one epoch.
     
@@ -88,9 +90,9 @@ def train_one_epoch(model, train_loader, optimizer, criterion, device, logger):
         # Compute loss (combine multi-scale logits)
         # Use segment-level labels when available; otherwise fall back to utt labels
 
-        loss_80ms = seg_loss(outputs['logits_80ms'], seg_label_tensors, 0.08, labels, criterion, device)
-        loss_160ms = seg_loss(outputs['logits_160ms'], seg_label_tensors, 0.16, labels, criterion, device)
-        loss_320ms = seg_loss(outputs['logits_320ms'], seg_label_tensors, 0.32, labels, criterion, device)
+        loss_80ms = seg_loss(outputs['logits_80ms'], seg_label_tensors, 0.08, labels, class_weights, device)
+        loss_160ms = seg_loss(outputs['logits_160ms'], seg_label_tensors, 0.16, labels, class_weights, device)
+        loss_320ms = seg_loss(outputs['logits_320ms'], seg_label_tensors, 0.32, labels, class_weights, device)
         
         # Utterance-level loss
         loss_utt = criterion(outputs['logits_utt'], labels)
@@ -115,7 +117,7 @@ def train_one_epoch(model, train_loader, optimizer, criterion, device, logger):
     avg_loss = running_loss / num_batches if num_batches > 0 else 0.0
     return avg_loss
 
-def eval_one_epoch(model, eval_loader, criterion, device, logger):
+def eval_one_epoch(model, eval_loader, criterion, class_weights, device, logger):
     """
     Evaluate for one epoch.
     """
@@ -153,9 +155,9 @@ def eval_one_epoch(model, eval_loader, criterion, device, logger):
 
             outputs = model(waveforms)
 
-            loss_80ms = seg_loss(outputs['logits_80ms'], seg_label_tensors, 0.08, labels, criterion, device)
-            loss_160ms = seg_loss(outputs['logits_160ms'], seg_label_tensors, 0.16, labels, criterion, device)
-            loss_320ms = seg_loss(outputs['logits_320ms'], seg_label_tensors, 0.32, labels, criterion, device)
+            loss_80ms = seg_loss(outputs['logits_80ms'], seg_label_tensors, 0.08, labels, class_weights, device)
+            loss_160ms = seg_loss(outputs['logits_160ms'], seg_label_tensors, 0.16, labels, class_weights, device)
+            loss_320ms = seg_loss(outputs['logits_320ms'], seg_label_tensors, 0.32, labels, class_weights, device)
             loss_utt = criterion(outputs['logits_utt'], labels)
             loss = loss_80ms + loss_160ms + loss_320ms + loss_utt
 
@@ -256,6 +258,14 @@ def args_to_dict(args: SimpleNamespace) -> dict:
     return serialized
 
 
+def compute_class_weights(labels, num_classes=2):
+    counts = np.bincount(labels, minlength=num_classes)
+    total = counts.sum()
+    safe_counts = np.maximum(counts, 1)
+    weights = total / (num_classes * safe_counts)
+    return torch.tensor(weights, dtype=torch.float)
+
+
 def main(args: argparse.Namespace):
     """
     Main training loop.
@@ -320,8 +330,31 @@ def main(args: argparse.Namespace):
         num_workers=args.num_workers,
         collate_fn=collate_fn
     )
+
+    train_labels = [sample["utt_label"] for sample in train_dataset.samples]
+    class_weights = compute_class_weights(train_labels, num_classes=args.num_classes).to(args.device)
+    logger.info(f"Class counts: {np.bincount(train_labels, minlength=args.num_classes).tolist()}")
+    logger.info(f"Class weights: {class_weights.detach().cpu().tolist()}")
     
-    # Evaluation dataset/loader (eval split)
+    # Evaluation datasets/loaders (dev + eval splits)
+    dev_dataset = PartailspoofDataset(
+        root_dir=args.data_dir,
+        split='dev',
+        segment=args.segment,
+        sample_rate=args.sample_rate,
+        target_length_sec=args.target_length_sec,
+        repeat_pad=args.repeat_pad,
+        use_rawboost=False,
+        rawboost_algo=0,
+        args=args
+    )
+    dev_loader = DataLoader(
+        dev_dataset,
+        batch_size=args.val_batch_size,
+        shuffle=False,
+        num_workers=args.num_workers,
+        collate_fn=collate_fn
+    )
     eval_dataset = PartailspoofDataset(
         root_dir=args.data_dir,
         split='eval',
@@ -343,6 +376,8 @@ def main(args: argparse.Namespace):
     
     logger.info(f"Train dataset size: {len(train_dataset)}")
     logger.info(f"Number of train batches per epoch: {len(train_loader)}")
+    logger.info(f"Dev dataset size: {len(dev_dataset)}")
+    logger.info(f"Number of dev batches per epoch: {len(dev_loader)}")
     logger.info(f"Eval dataset size: {len(eval_dataset)}")
     logger.info(f"Number of eval batches per epoch: {len(eval_loader)}")
     
@@ -362,26 +397,48 @@ def main(args: argparse.Namespace):
     )
     
     # Loss function
-    criterion = torch.nn.CrossEntropyLoss()
+    criterion = torch.nn.CrossEntropyLoss(weight=class_weights)
     
     logger.info("=" * 80)
     logger.info("Starting training...")
     logger.info("=" * 80)
     
     # Training loop
-    best_eval_loss = float("inf")
+    best_dev_loss = float("inf")
+    no_improve_epochs = 0
     for epoch in range(args.epochs):
         logger.info(f"Epoch [{epoch+1}/{args.epochs}]")
         
         # Train one epoch
-        train_loss = train_one_epoch(model, train_loader, optimizer, criterion, args.device, logger)
+        train_loss = train_one_epoch(model, train_loader, optimizer, criterion, class_weights, args.device, logger)
         scheduler.step()
         
         logger.info(f"Train Loss: {train_loss:.4f}")
         
+        dev_metrics = None
         eval_metrics = None
         if (epoch + 1) % args.val_interval == 0 and args.val_eval:
-            eval_metrics = eval_one_epoch(model, eval_loader, criterion, args.device, logger)
+            dev_metrics = eval_one_epoch(model, dev_loader, criterion, class_weights, args.device, logger)
+            eval_metrics = eval_one_epoch(model, eval_loader, criterion, class_weights, args.device, logger)
+            logger.info(
+                "Dev Loss: {:.4f} (80ms {:.4f}, 160ms {:.4f}, 320ms {:.4f}, utt {:.4f}) | "
+                "Acc: {:.4f} (80ms {:.4f}, 160ms {:.4f}, 320ms {:.4f}) | "
+                "EER: {:.4f} (80ms {:.4f}, 160ms {:.4f}, 320ms {:.4f})".format(
+                    dev_metrics["loss"],
+                    dev_metrics["loss_80ms"],
+                    dev_metrics["loss_160ms"],
+                    dev_metrics["loss_320ms"],
+                    dev_metrics["loss_utt"],
+                    dev_metrics["accuracy"],
+                    dev_metrics["acc_80ms"],
+                    dev_metrics["acc_160ms"],
+                    dev_metrics["acc_320ms"],
+                    dev_metrics["eer"],
+                    dev_metrics["eer_80ms"],
+                    dev_metrics["eer_160ms"],
+                    dev_metrics["eer_320ms"],
+                )
+            )
             logger.info(
                 "Eval Loss: {:.4f} (80ms {:.4f}, 160ms {:.4f}, 320ms {:.4f}, utt {:.4f}) | "
                 "Acc: {:.4f} (80ms {:.4f}, 160ms {:.4f}, 320ms {:.4f}) | "
@@ -401,8 +458,9 @@ def main(args: argparse.Namespace):
                     eval_metrics["eer_320ms"],
                 )
             )
-            if eval_metrics["loss"] < best_eval_loss:
-                best_eval_loss = eval_metrics["loss"]
+            if dev_metrics["loss"] < best_dev_loss:
+                best_dev_loss = dev_metrics["loss"]
+                no_improve_epochs = 0
                 best_ckpt_path = save_dir / "checkpoint_best.pt"
                 torch.save({
                     'epoch': epoch + 1,
@@ -410,9 +468,18 @@ def main(args: argparse.Namespace):
                     'optimizer_state_dict': optimizer.state_dict(),
                     'scheduler_state_dict': scheduler.state_dict(),
                     'train_loss': train_loss,
+                    'dev_loss': dev_metrics["loss"],
                     'eval_loss': eval_metrics["loss"],
                 }, best_ckpt_path)
                 logger.info(f"Saved best checkpoint to {best_ckpt_path}")
+            else:
+                no_improve_epochs += 1
+                if args.early_stop > 0 and no_improve_epochs >= args.early_stop:
+                    logger.info(
+                        "Early stopping: no dev loss improvement for %d epochs.",
+                        args.early_stop,
+                    )
+                    break
 
         # Log to WandB
         if hasattr(args, 'wandb_run_name') and args.wandb_run_name:
@@ -420,6 +487,19 @@ def main(args: argparse.Namespace):
                 'epoch': epoch + 1,
                 'train_loss': train_loss,
                 'learning_rate': scheduler.get_last_lr()[0],
+                'dev_loss': dev_metrics["loss"] if dev_metrics else None,
+                'dev_loss_80ms': dev_metrics["loss_80ms"] if dev_metrics else None,
+                'dev_loss_160ms': dev_metrics["loss_160ms"] if dev_metrics else None,
+                'dev_loss_320ms': dev_metrics["loss_320ms"] if dev_metrics else None,
+                'dev_loss_utt': dev_metrics["loss_utt"] if dev_metrics else None,
+                'dev_accuracy': dev_metrics["accuracy"] if dev_metrics else None,
+                'dev_acc_80ms': dev_metrics["acc_80ms"] if dev_metrics else None,
+                'dev_acc_160ms': dev_metrics["acc_160ms"] if dev_metrics else None,
+                'dev_acc_320ms': dev_metrics["acc_320ms"] if dev_metrics else None,
+                'dev_eer': dev_metrics["eer"] if dev_metrics else None,
+                'dev_eer_80ms': dev_metrics["eer_80ms"] if dev_metrics else None,
+                'dev_eer_160ms': dev_metrics["eer_160ms"] if dev_metrics else None,
+                'dev_eer_320ms': dev_metrics["eer_320ms"] if dev_metrics else None,
                 'eval_loss': eval_metrics["loss"] if eval_metrics else None,
                 'eval_loss_80ms': eval_metrics["loss_80ms"] if eval_metrics else None,
                 'eval_loss_160ms': eval_metrics["loss_160ms"] if eval_metrics else None,
@@ -502,6 +582,12 @@ if __name__ == "__main__":
     parser.add_argument("--save_dir", default="./checkpoints")
     parser.add_argument("--experiment_name", default=None)
     parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument(
+        "--early_stop",
+        type=int,
+        default=10,
+        help="Stop if dev loss does not improve for N validation epochs (0 disables).",
+    )
     
     ##===================================================Mamba Config ======================================================================#
     

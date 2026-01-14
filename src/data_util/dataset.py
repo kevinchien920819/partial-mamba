@@ -171,14 +171,14 @@ class PartailspoofDataset(Dataset):
 
         self.audio_dir = self.root_dir / split / "con_wav"
         protocol_file = self.root_dir / "protocols" / "PartialSpoof_LA_cm_protocols" / f"PartialSpoof.LA.cm.{split}.trl.txt"
-        # Load protocol file for utterance labels (bonafide=0, spoof=1)
+        # Load protocol file for utterance labels (spoof=0, bonafide=1)
         if protocol_file.exists():
             with open(protocol_file, 'r') as f:
                 for line in f:
                     parts = line.strip().split()
                     if len(parts) >= 5:
                         speaker_id, audio_name, _, spoof_type, key = parts[:5]
-                        utt_label = 0 if key == "bonafide" else 1  # 0: genuine, 1: spoof
+                        utt_label = 1 if key == "bonafide" else 0  # 0: spoof, 1: bona fide
                     audio_path = self.audio_dir / f"{audio_name}.wav"
                     self.samples.append({
                         "audio_path": audio_path,
@@ -236,7 +236,7 @@ class PartailspoofDataset(Dataset):
         Returns:
             waveform: Tensor of shape (target_length,)
             length: Actual length of waveform (before padding)
-            label: Class label (0=bonafide, 1=spoof)
+            label: Class label (0=spoof, 1=bona fide)
         """
         sample = self.samples[index]
         wav_path = sample['audio_path']
